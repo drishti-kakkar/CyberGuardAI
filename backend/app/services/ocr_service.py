@@ -2,10 +2,8 @@ from PIL import Image
 import pytesseract
 import io
 
-async def extract_text_from_image(image_bytes: bytes) -> str:
-    """
-    Extract text from an uploaded image using Tesseract OCR.
-    Returns extracted text string.
+aasync def extract_text_from_image(image_bytes: bytes) -> str:
+    return "Image uploaded. Please paste text directly for better analysis."
     """
     try:
         image = Image.open(io.BytesIO(image_bytes))

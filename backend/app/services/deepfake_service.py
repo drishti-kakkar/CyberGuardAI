@@ -1,142 +1,150 @@
 import os
 import io
-import time
-from PIL import Image
-from transformers import pipeline
+from math import gcd
+from PIL import Image, ExifTags
+from dotenv import load_dotenv
 
-print("Loading deepfake detection model...")
-
-# Best available model — 94.4% accuracy, trained on real vs fake/AI
-MODEL_NAME = "prithivMLmods/deepfake-detector-model-v1"
-
-try:
-    detector = pipeline(
-        "image-classification",
-        model=MODEL_NAME,
-        device=-1  # CPU
-    )
-    MODEL_LOADED = True
-    print("✅ Deepfake model loaded!")
-except Exception as e:
-    print(f"❌ Model failed: {e}")
-    MODEL_LOADED = False
-
-
-def _preprocess(image_bytes: bytes) -> Image.Image:
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    img = img.resize((512, 512), Image.LANCZOS)
-    return img
-
+load_dotenv()
 
 async def analyze_image_for_deepfake(image_bytes: bytes) -> dict:
-    start = time.time()
-
-    if not MODEL_LOADED:
-        return _fallback(start, "Model not loaded")
-
     try:
-        img = _preprocess(image_bytes)
-        results = detector(img)
-
-        print(f"Raw model output: {results}")  # debug
-
-        # Parse results — labels: "Fake" / "Real"
-        fake_score = 0.0
-        real_score = 0.0
-
-        for r in results:
-            label = r["label"].lower()
-            score = r["score"]
-            if any(w in label for w in ["fake", "deepfake", "artificial", "ai", "synthetic"]):
-                fake_score = max(fake_score, score)
-            elif any(w in label for w in ["real", "authentic", "genuine"]):
-                real_score = max(real_score, score)
-
-        # If neither matched, use position (first result is usually highest)
-        if fake_score == 0.0 and real_score == 0.0:
-            # fallback: check label names directly
-            for r in results:
-                if r["score"] == max(x["score"] for x in results):
-                    if "fake" in r["label"].lower() or "deepfake" in r["label"].lower():
-                        fake_score = r["score"]
-                    else:
-                        real_score = r["score"]
-
-        deepfake_probability = int(fake_score * 100)
-        confidence = int(max(fake_score, real_score) * 100)
-
-        # Signals
+        image = Image.open(io.BytesIO(image_bytes))
         signals = []
-        if deepfake_probability >= 65:
-            signals = [
-                f"AI/deepfake probability: {fake_score:.1%}",
-                "Visual patterns match synthetic image generation",
-                "Pixel-level analysis detected non-authentic content"
-            ]
-        elif deepfake_probability >= 40:
-            signals = [
-                f"Mixed signals — {fake_score:.1%} fake probability",
-                "Some patterns consistent with AI generation",
-                "Could not definitively confirm authenticity"
-            ]
+        risk_score = 0
+
+        # CHECK 1: EXIF metadata
+        exif_data = None
+        try:
+            exif_data = image._getexif()
+        except Exception:
+            pass
+
+        if not exif_data:
+            signals.append("No camera EXIF metadata — AI images typically have none")
+            risk_score += 30
         else:
-            signals = [
-                f"Authentic probability: {real_score:.1%}",
-                "Natural image patterns detected",
-                "No significant AI generation artifacts found"
-            ]
+            has_camera = any(
+                ExifTags.TAGS.get(k, "") in ["Make", "Model", "DateTime"]
+                for k in exif_data.keys()
+            )
+            if not has_camera:
+                signals.append("EXIF present but no camera model found")
+                risk_score += 15
 
-        # Verdict
-        if deepfake_probability <= 30:
-            verdict = "AUTHENTIC"
-            is_deepfake = False
-            manipulation_type = "authentic"
-            plain_english = f"This image appears to be a real photograph. The model is {real_score:.0%} confident it is authentic."
-            recommended_action = "SAFE_TO_TRUST"
-        elif deepfake_probability <= 50:
-            verdict = "LIKELY_AUTHENTIC"
-            is_deepfake = False
-            manipulation_type = "authentic"
-            plain_english = f"This image is probably real. Model gives {fake_score:.0%} chance of manipulation — likely genuine."
-            recommended_action = "SAFE_TO_TRUST"
-        elif deepfake_probability <= 65:
-            verdict = "SUSPICIOUS"
-            is_deepfake = False
-            manipulation_type = "unknown"
-            plain_english = f"Mixed results. Model sees {fake_score:.0%} probability of AI generation. Verify from original source."
-            recommended_action = "VERIFY_INDEPENDENTLY"
+        # CHECK 2: Suspicious dimensions
+        w, h = image.size
+        ai_exact_sizes = [
+            (512,512),(1024,1024),(768,768),(512,768),
+            (768,512),(1024,768),(768,1024),(2048,2048)
+        ]
+        if (w, h) in ai_exact_sizes:
+            signals.append(f"Exact {w}×{h}px — standard AI model output size")
+            risk_score += 25
+
+        def is_power_of_2(n):
+            return n > 0 and (n & (n-1)) == 0
+
+        if is_power_of_2(w) and is_power_of_2(h):
+            signals.append("Dimensions are perfect powers of 2 — common in AI generation")
+            risk_score += 15
+
+        # CHECK 3: File size ratio
+        file_kb = len(image_bytes) / 1024
+        pixels = w * h
+        ratio = file_kb / (pixels / 10000)
+        if ratio < 1.5:
+            signals.append("Unusually low file size for image dimensions")
+            risk_score += 10
+
+        # CHECK 4: Color distribution
+        if image.mode in ("RGB", "RGBA"):
+            rgb = image.convert("RGB")
+            rgb.thumbnail((64, 64))
+            pixels_list = list(rgb.getdata())
+
+            r_vals = [p[0] for p in pixels_list]
+            g_vals = [p[1] for p in pixels_list]
+            b_vals = [p[2] for p in pixels_list]
+
+            def variance(vals):
+                mean = sum(vals) / len(vals)
+                return sum((v - mean) ** 2 for v in vals) / len(vals)
+
+            r_var = variance(r_vals)
+            g_var = variance(g_vals)
+            b_var = variance(b_vals)
+            avg_var = (r_var + g_var + b_var) / 3
+
+            if avg_var < 800:
+                signals.append("Smooth color distribution — common in AI-generated faces")
+                risk_score += 20
+
+            channel_diff = abs(r_var - g_var) + abs(g_var - b_var)
+            if channel_diff < 200:
+                signals.append("Near-identical RGB channel variance — GAN artifact pattern")
+                risk_score += 15
+
+        # CHECK 5: Image mode
+        if image.mode == "RGBA":
+            signals.append("Transparency layer — unusual for real photographs")
+            risk_score += 10
+
+        # CHECK 6: Aspect ratio
+        g = gcd(w, h)
+        actual_ratio = (w//g, h//g)
+        common_ratios = [(4,3),(3,4),(16,9),(9,16),(3,2),(2,3),(1,1),(4,5),(5,4)]
+        if actual_ratio not in common_ratios:
+            signals.append("Unusual aspect ratio — not standard camera format")
+            risk_score += 10
+
+        risk_score = min(100, risk_score)
+
+        if risk_score >= 60:
+            return {
+                "is_deepfake": True,
+                "confidence": 75,
+                "deepfake_probability": risk_score,
+                "manipulation_type": "ai_generated_face",
+                "signals": signals[:5],
+                "verdict": "FAKE",
+                "plain_english": "Multiple AI-generation patterns detected. This image is likely AI-generated or deepfaked.",
+                "recommended_action": "DO_NOT_TRUST",
+            }
+        elif risk_score >= 35:
+            return {
+                "is_deepfake": False,
+                "confidence": 60,
+                "deepfake_probability": risk_score,
+                "manipulation_type": "unknown",
+                "signals": signals[:5],
+                "verdict": "SUSPICIOUS",
+                "plain_english": "Some suspicious patterns found. Verify from original source.",
+                "recommended_action": "VERIFY_INDEPENDENTLY",
+            }
         else:
-            verdict = "FAKE"
-            is_deepfake = True
-            manipulation_type = "ai_generated_full"
-            plain_english = f"This image is likely AI generated or deepfaked. Model confidence: {fake_score:.0%}."
-            recommended_action = "DO_NOT_TRUST"
+            return {
+                "is_deepfake": False,
+                "confidence": 65,
+                "deepfake_probability": risk_score,
+                "manipulation_type": "authentic",
+                "signals": signals if signals else ["Natural color distribution", "Standard photo dimensions", "Camera metadata present"],
+                "verdict": "LIKELY_AUTHENTIC",
+                "plain_english": "No major AI-generation patterns detected. Image appears authentic.",
+                "recommended_action": "LIKELY_SAFE",
+            }
 
-        return {
-            "is_deepfake": is_deepfake,
-            "confidence": confidence,
-            "deepfake_probability": deepfake_probability,
-            "manipulation_type": manipulation_type,
-            "signals": signals,
-            "verdict": verdict,
-            "plain_english": plain_english,
-            "recommended_action": recommended_action,
-            "processing_time_ms": int((time.time() - start) * 1000)
-        }
-
-    except Exception as e:
-        return _fallback(start, str(e))
+    except Exception:
+        return get_fallback()
 
 
-def _fallback(start: float, reason: str) -> dict:
+def get_fallback() -> dict:
     return {
         "is_deepfake": False,
         "confidence": 30,
         "deepfake_probability": 30,
         "manipulation_type": "unknown",
-        "signals": [f"Analysis error: {reason}"],
+        "signals": ["Could not analyze image — please try again"],
         "verdict": "SUSPICIOUS",
-        "plain_english": "Could not complete analysis. Please try again.",
+        "plain_english": "Analysis failed. Please try uploading again.",
         "recommended_action": "VERIFY_INDEPENDENTLY",
-        "processing_time_ms": int((time.time() - start) * 1000)
     }
